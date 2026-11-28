@@ -93,7 +93,7 @@ final class NotaAssinaturaDigital
 
             $ls = $this->enviarLibreSignEtapa($pedidoId, $etapa, $payload, $responsavel, $login);
             if ($ls !== null) {
-                $assinatura = $this->aplicarResultadoLibreSign($assinatura, $ls, $payload);
+                $assinatura = $this->aplicarResultadoLibreSign($assinatura, $ls, $payload, $etapa);
                 $st = mb_strtolower(trim((string) ($assinatura['status_libresign'] ?? '')));
                 // Só tenta de novo se o orquestrador não concluiu (evita 2× find/sign no LS).
                 if (! in_array($st, ['assinado', 'completo', '3'], true)) {
@@ -551,9 +551,16 @@ final class NotaAssinaturaDigital
                 $mesmoLogin = $loginSlot !== null
                     && mb_strtolower(trim((string) ($v['login'] ?? ''))) === mb_strtolower($loginSlot);
                 if ($mesmoCargo || $mesmoUid || $mesmoLogin) {
-                    $visuais[$i]['signed'] = true;
-                    $visuais[$i]['status'] = 'Assinado digitalmente';
+                    $temLs = trim((string) ($assinatura['url_validacao_libresign'] ?? $visuais[$i]['url_validacao_libresign'] ?? '')) !== ''
+                        || trim((string) ($assinatura['libresign_uuid'] ?? '')) !== '';
+                    $visuais[$i]['signed'] = $temLs;
+                    $visuais[$i]['status'] = $temLs
+                        ? 'Assinado digitalmente'
+                        : 'Registrado no i-Educar (LibreSign pendente)';
                     $visuais[$i]['quando'] = $quando;
+                    if (! empty($assinatura['url_validacao_libresign'])) {
+                        $visuais[$i]['url_validacao_libresign'] = $assinatura['url_validacao_libresign'];
+                    }
                     $visuais[$i]['nome'] = $responsavel !== '' ? $responsavel : (string) ($v['nome'] ?? $cargo);
                     $visuais[$i]['cargo'] = $cargo;
                     if ($uid > 0) {
@@ -567,16 +574,21 @@ final class NotaAssinaturaDigital
                 }
             }
             if (! $jaTem) {
+                $temLs = trim((string) ($assinatura['url_validacao_libresign'] ?? '')) !== ''
+                    || trim((string) ($assinatura['libresign_uuid'] ?? '')) !== '';
                 $visuais[] = array_filter([
                     'nome' => $responsavel !== '' ? $responsavel : $cargo,
                     'cargo' => $cargo,
                     'quando' => $quando,
                     'login' => $loginSlot,
                     'user_id' => $uid > 0 ? $uid : null,
-                    'signed' => true,
-                    'status' => 'Assinado digitalmente',
+                    'signed' => $temLs,
+                    'status' => $temLs
+                        ? 'Assinado digitalmente'
+                        : 'Registrado no i-Educar (LibreSign pendente)',
                     'codigo_validacao' => $assinatura['codigo_validacao'] ?? null,
                     'url_validacao' => $assinatura['url_validacao'] ?? null,
+                    'url_validacao_libresign' => $assinatura['url_validacao_libresign'] ?? null,
                 ], static fn ($v) => $v !== null && $v !== '');
             }
 
@@ -641,7 +653,7 @@ final class NotaAssinaturaDigital
 
                     return;
                 }
-                $assinatura = $this->aplicarResultadoLibreSign($assinatura, $ls, $p);
+                $assinatura = $this->aplicarResultadoLibreSign($assinatura, $ls, $p, $etapa);
                 $st = mb_strtolower(trim((string) ($assinatura['status_libresign'] ?? '')));
                 if (! in_array($st, ['assinado', 'completo', '3'], true)) {
                     $assinatura = $this->concluirLibreSignSePendente($assinatura);
@@ -702,21 +714,40 @@ final class NotaAssinaturaDigital
      * @param  array<string,mixed>  $payload
      * @return array<string,mixed>
      */
-    private function aplicarResultadoLibreSign(array $assinatura, array $ls, array &$payload): array
+    private function aplicarResultadoLibreSign(array $assinatura, array $ls, array &$payload, ?string $etapa = null): array
     {
         $assinatura['pedido_assinatura_id'] = (int) ($ls['pedido']['id'] ?? 0) ?: null;
         $assinatura['libresign_uuid'] = $ls['pedido']['libresign_uuid'] ?? null;
         $assinatura['status_libresign'] = $ls['pedido']['status'] ?? 'aguardando';
-        $visual = $ls['assinaturas_visuais'][0] ?? null;
+
+        $cargo = $etapa !== null && $etapa !== ''
+            ? PedidoCarrinho::rotuloEtapa($etapa)
+            : trim((string) ($assinatura['cargo'] ?? ''));
+        $visuais = is_array($ls['assinaturas_visuais'] ?? null) ? $ls['assinaturas_visuais'] : [];
+        $visual = $this->visualPorCargo($visuais, $cargo);
+
+        // Trilha: cada etapa tem UUID próprio — nunca herdar o da 1ª assinatura.
+        $metaPedido = is_array($ls['pedido']['meta'] ?? null) ? $ls['pedido']['meta'] : [];
+        $trilha = is_array($metaPedido['libresign_trilha'] ?? null) ? $metaPedido['libresign_trilha'] : [];
+        $itemTrilha = $this->trilhaPorCargo($trilha, $cargo);
+        if ($itemTrilha !== null) {
+            if (! empty($itemTrilha['uuid'])) {
+                $assinatura['libresign_uuid'] = $itemTrilha['uuid'];
+            }
+            if (! empty($itemTrilha['url'])) {
+                $assinatura['url_validacao_libresign'] = $itemTrilha['url'];
+            }
+        }
+
         if (is_array($visual)) {
             if (! empty($visual['codigo_validacao'])) {
                 $assinatura['codigo_validacao'] = $visual['codigo_validacao'];
             }
             $portal = trim((string) ($visual['url_validacao_portal'] ?? $visual['url_validacao'] ?? ''));
-            if ($portal !== '') {
+            if ($portal !== '' && ! str_contains($portal, '/apps/libresign/')) {
                 $assinatura['url_validacao'] = $portal;
             }
-            if (! empty($visual['url_validacao_libresign'])) {
+            if (! empty($visual['url_validacao_libresign']) && empty($assinatura['url_validacao_libresign'])) {
                 $assinatura['url_validacao_libresign'] = $visual['url_validacao_libresign'];
             }
         }
@@ -726,6 +757,49 @@ final class NotaAssinaturaDigital
         }
 
         return $assinatura;
+    }
+
+    /**
+     * @param  list<array<string,mixed>>  $visuais
+     * @return array<string,mixed>|null
+     */
+    private function visualPorCargo(array $visuais, string $cargo): ?array
+    {
+        $cargo = mb_strtolower(trim($cargo));
+        if ($cargo !== '') {
+            foreach ($visuais as $v) {
+                if (! is_array($v)) {
+                    continue;
+                }
+                if (mb_strtolower(trim((string) ($v['cargo'] ?? ''))) === $cargo) {
+                    return $v;
+                }
+            }
+        }
+
+        return is_array($visuais[0] ?? null) ? $visuais[0] : null;
+    }
+
+    /**
+     * @param  list<array<string,mixed>>  $trilha
+     * @return array<string,mixed>|null
+     */
+    private function trilhaPorCargo(array $trilha, string $cargo): ?array
+    {
+        $cargo = mb_strtolower(trim($cargo));
+        if ($cargo === '') {
+            return null;
+        }
+        foreach ($trilha as $item) {
+            if (! is_array($item)) {
+                continue;
+            }
+            if (mb_strtolower(trim((string) ($item['cargo'] ?? ''))) === $cargo) {
+                return $item;
+            }
+        }
+
+        return null;
     }
 
     private function sincronizarEtapaLibreSign(array $assinatura, string $etapa): array
@@ -756,17 +830,35 @@ final class NotaAssinaturaDigital
                 $assinatura['status_libresign'] = $st;
             }
 
-            // Espelha URL portal do visual, se existir.
+            // Espelha portal/LS do visual da MESMA etapa (não o [0] da trilha).
             $meta = is_array($pedido['meta'] ?? null) ? $pedido['meta'] : [];
-            $visual = is_array($meta['assinaturas_visuais'][0] ?? null) ? $meta['assinaturas_visuais'][0] : null;
+            $visuais = is_array($meta['assinaturas_visuais'] ?? null) ? $meta['assinaturas_visuais'] : [];
+            $cargo = PedidoCarrinho::rotuloEtapa($etapa);
+            $visual = $this->visualPorCargo($visuais, $cargo);
+            $itemTrilha = $this->trilhaPorCargo(
+                is_array($meta['libresign_trilha'] ?? null) ? $meta['libresign_trilha'] : [],
+                $cargo,
+            );
+            if ($itemTrilha !== null) {
+                if (! empty($itemTrilha['uuid'])) {
+                    $assinatura['libresign_uuid'] = $itemTrilha['uuid'];
+                }
+                if (! empty($itemTrilha['url'])) {
+                    $assinatura['url_validacao_libresign'] = $itemTrilha['url'];
+                }
+            }
             if (is_array($visual)) {
                 $portalVisual = trim((string) ($visual['url_validacao_portal'] ?? ''));
-                if ($portalVisual !== '') {
+                if ($portalVisual !== '' && ! str_contains($portalVisual, '/apps/libresign/')) {
                     $assinatura['url_validacao'] = $portalVisual;
                 }
-                if (! empty($visual['url_validacao_libresign'])) {
+                if (! empty($visual['url_validacao_libresign']) && empty($assinatura['url_validacao_libresign'])) {
                     $assinatura['url_validacao_libresign'] = $visual['url_validacao_libresign'];
-                } elseif (! empty($visual['url_validacao']) && str_contains((string) $visual['url_validacao'], '/apps/libresign/')) {
+                } elseif (
+                    empty($assinatura['url_validacao_libresign'])
+                    && ! empty($visual['url_validacao'])
+                    && str_contains((string) $visual['url_validacao'], '/apps/libresign/')
+                ) {
                     $assinatura['url_validacao_libresign'] = $visual['url_validacao'];
                 }
             }
