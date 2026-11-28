@@ -1,0 +1,9 @@
+{
+  "package": "i-educar-almoxarifado-escolar-package",
+  "composer": "buriti/i-educar-almoxarifado-escolar-package",
+  "version": "0.2.7",
+  "sha": "pending",
+  "full_sha": "pending",
+  "deployed_at": "2026-11-28T16:59:34Z",
+  "source": "github-actions"
+}
