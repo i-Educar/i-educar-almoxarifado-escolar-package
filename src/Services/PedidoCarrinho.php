@@ -746,8 +746,13 @@ final class PedidoCarrinho
                 return null;
             }
             // Entrega aguarda Em trânsito (separação / remessa são operacionais).
-            if ($etapa === 'entrega' && ! self::emTransito($payload)) {
-                return null;
+            if ($etapa === 'entrega') {
+                $emTransito = $status === self::STATUS_EM_TRANSITO
+                    || ! empty($payload['em_transito_em'])
+                    || $status === self::STATUS_ENTREGUE;
+                if (! $emTransito) {
+                    return null;
+                }
             }
 
             return $etapa;
