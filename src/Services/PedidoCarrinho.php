@@ -738,6 +738,7 @@ final class PedidoCarrinho
         if (self::finalizado($payload)) {
             return null;
         }
+        $status = self::normalizarStatus((string) ($payload['status'] ?? ''));
         foreach (self::ETAPAS_ASSINATURA as $etapa) {
             if (! empty($payload['assinaturas'][$etapa])) {
                 continue;
@@ -759,6 +760,137 @@ final class PedidoCarrinho
         }
 
         return null;
+    }
+
+    /**
+     * Avança uma única etapa do ciclo e, quando a etapa é formal, assina com o usuário informado.
+     *
+     * @return array{etapa:string,status:string,assinatura:bool,message:string}
+     */
+    public static function avancarProximaEtapa(int $pedidoId, \App\User $user): array
+    {
+        $pedido = self::obter($pedidoId);
+        $payload = $pedido['payload'];
+        $status = self::normalizarStatus((string) ($payload['status'] ?? ''));
+
+        if (self::finalizado($payload)) {
+            throw new RuntimeException('Pedido já conferido e finalizado — não é possível avançar.');
+        }
+        if ($status === self::STATUS_CARRINHO) {
+            throw new RuntimeException('Feche o pedido antes de avançar o fluxo.');
+        }
+
+        $passo = self::passoSeguinte($status);
+        if ($passo === null) {
+            throw new RuntimeException('Não há próxima etapa para este pedido.');
+        }
+
+        self::exigirPermissaoDoPasso($user, $passo['permissao'], $passo['rotulo']);
+
+        $nome = trim((string) ($user->name ?? $user->login ?? $user->email ?? 'Usuário'));
+        if ($nome === '') {
+            $nome = 'Usuário';
+        }
+        $login = isset($user->login) ? (string) $user->login : null;
+        $usuarioId = (int) $user->getAuthIdentifier();
+
+        if ($passo['tipo'] === 'assinatura') {
+            self::assinar(
+                $pedidoId,
+                $passo['etapa'],
+                $nome,
+                'Confirmado via QR Code',
+                $usuarioId,
+                $login,
+            );
+        } elseif ($passo['acao'] === 'marcar_separado') {
+            self::marcarSeparado($pedidoId, $nome);
+        } else {
+            self::marcarEmTransito($pedidoId);
+        }
+
+        $depois = self::obter($pedidoId);
+        $p = $depois['payload'];
+        $novo = self::normalizarStatus((string) ($p['status'] ?? ''));
+        $p['qr_ultima_etapa'] = $passo['etapa'];
+        $p['qr_ultima_acao_em'] = now()->toDateTimeString();
+        $p['qr_ultima_acao_por'] = $usuarioId;
+        PocRegistro::atualizar(
+            $pedidoId,
+            $p,
+            (string) ($p['escola'] ?? ''),
+            $novo.' · QR · '.$passo['rotulo']
+        );
+
+        $mensagem = 'Pedido avançou para '.self::rotuloStatus($novo, $p).'.';
+        if ($passo['tipo'] === 'assinatura') {
+            $mensagem .= ' Assinatura de '.$nome.'.';
+        }
+
+        return [
+            'etapa' => $passo['etapa'],
+            'status' => $novo,
+            'assinatura' => $passo['tipo'] === 'assinatura',
+            'message' => $mensagem,
+        ];
+    }
+
+    /**
+     * @return array{tipo:'assinatura'|'operacional',etapa:string,acao:?string,permissao:string,rotulo:string}|null
+     */
+    private static function passoSeguinte(string $status): ?array
+    {
+        return match ($status) {
+            self::STATUS_SOLICITADO => [
+                'tipo' => 'assinatura',
+                'etapa' => 'aceite',
+                'acao' => null,
+                'permissao' => 'aceite',
+                'rotulo' => 'Aceite',
+            ],
+            self::STATUS_ACEITO, self::STATUS_SEPARACAO => [
+                'tipo' => 'operacional',
+                'etapa' => 'separacao',
+                'acao' => 'marcar_separado',
+                'permissao' => 'separacao',
+                'rotulo' => 'Separação',
+            ],
+            self::STATUS_SEPARADO => [
+                'tipo' => 'operacional',
+                'etapa' => 'em_transito',
+                'acao' => 'em_transito',
+                'permissao' => 'separacao',
+                'rotulo' => 'Em trânsito',
+            ],
+            self::STATUS_EM_TRANSITO => [
+                'tipo' => 'assinatura',
+                'etapa' => 'entrega',
+                'acao' => null,
+                'permissao' => 'entrega',
+                'rotulo' => 'Entrega',
+            ],
+            self::STATUS_ENTREGUE => [
+                'tipo' => 'assinatura',
+                'etapa' => 'conferencia',
+                'acao' => null,
+                'permissao' => 'conferencia',
+                'rotulo' => 'Conferência',
+            ],
+            default => null,
+        };
+    }
+
+    private static function exigirPermissaoDoPasso(\App\User $user, string $permissao, string $rotulo): void
+    {
+        $ok = match ($permissao) {
+            'aceite', 'entrega', 'conferencia' => \iEducar\Packages\BuritiAlmoxarifadoEscolar\Support\PermissoesAlmoxarifado::podeAssinar($user, $permissao),
+            'separacao' => \iEducar\Packages\BuritiAlmoxarifadoEscolar\Support\PermissoesAlmoxarifado::podeAssinar($user, 'separacao')
+                || \iEducar\Packages\BuritiAlmoxarifadoEscolar\Support\PermissoesAlmoxarifado::podeOperarDeposito($user),
+            default => false,
+        };
+        if (! $ok) {
+            throw new RuntimeException('Sem permissão para a etapa '.$rotulo.'.');
+        }
     }
 
     /**
@@ -1114,6 +1246,98 @@ final class PedidoCarrinho
         }
 
         return 'emitir_remessa';
+    }
+
+    /**
+     * Ações que a tela web mostraria agora, para o usuário informado.
+     * O app só executa o que estiver aqui.
+     *
+     * @param  array<string,mixed>  $payload
+     * @return list<array{id:string,rotulo:string,permitido:bool,etapa?:string,motivo:?string}>
+     */
+    public static function acoesPara(\App\User $user, array $payload): array
+    {
+        $status = self::normalizarStatus((string) ($payload['status'] ?? ''));
+        $finalizado = self::finalizado($payload);
+        $bloqueio = self::bloqueiaEntrega($payload);
+        $proximaOp = self::proximaAcaoOperacional($payload);
+        $proximaAss = self::proximaEtapaPendente($payload);
+        $perms = \iEducar\Packages\BuritiAlmoxarifadoEscolar\Support\PermissoesAlmoxarifado::class;
+        $podeDeposito = $perms::podeOperarDeposito($user);
+        $podeSeparacao = $podeDeposito || $perms::podeAssinar($user, 'separacao');
+        $podeRemessa = $perms::podeEmitirRemessa($user) && self::podeEmitirRemessa($payload);
+        $semCobertura = self::itensSemCobertura($payload);
+        $etapaBloqueada = $proximaAss !== null
+            && in_array($proximaAss, ['entrega', 'conferencia'], true)
+            && ($bloqueio || $semCobertura !== []);
+
+        $acoes = [];
+        if ($status === self::STATUS_CARRINHO) {
+            $acoes[] = [
+                'id' => 'adicionar_item',
+                'rotulo' => 'Adicionar item',
+                'permitido' => true,
+                'motivo' => null,
+            ];
+            if (($payload['itens'] ?? []) !== []) {
+                $acoes[] = [
+                    'id' => 'fechar',
+                    'rotulo' => 'Fechar pedido',
+                    'permitido' => true,
+                    'motivo' => null,
+                ];
+            }
+        }
+
+        if (! $finalizado && ! $bloqueio && $proximaOp === 'marcar_separado') {
+            $acoes[] = [
+                'id' => 'marcar_separado',
+                'rotulo' => 'Marcar separado',
+                'permitido' => $podeSeparacao,
+                'motivo' => $podeSeparacao ? null : 'Sem permissão para marcar a separação operacional.',
+            ];
+        }
+
+        if (! $finalizado && ! $bloqueio && $proximaOp === 'emitir_remessa') {
+            $acoes[] = [
+                'id' => 'em_transito',
+                'rotulo' => 'Marcar em trânsito',
+                'permitido' => $podeRemessa,
+                'motivo' => $podeRemessa ? null : 'Sem permissão para marcar Em trânsito / emitir remessa.',
+            ];
+            $acoes[] = [
+                'id' => 'qr',
+                'rotulo' => 'Remessa / QR',
+                'permitido' => $podeRemessa,
+                'motivo' => $podeRemessa ? null : 'Sem permissão para emitir remessa/QR (operação do depósito).',
+            ];
+        } elseif ($podeRemessa && in_array($status, [self::STATUS_EM_TRANSITO, self::STATUS_ENTREGUE], true)) {
+            $acoes[] = [
+                'id' => 'qr',
+                'rotulo' => 'QR',
+                'permitido' => true,
+                'motivo' => null,
+            ];
+        }
+
+        if ($proximaAss !== null && $status !== self::STATUS_CARRINHO && ! $finalizado) {
+            $pode = ! $etapaBloqueada && $perms::podeAssinar($user, $proximaAss);
+            $motivo = null;
+            if ($etapaBloqueada) {
+                $motivo = 'Entrega e conferência bloqueadas enquanto houver itens faltosos ou saldo insuficiente.';
+            } elseif (! $perms::podeAssinar($user, $proximaAss)) {
+                $motivo = 'Seu perfil não pode assinar «'.self::rotuloEtapa($proximaAss).'».';
+            }
+            $acoes[] = [
+                'id' => 'assinar',
+                'etapa' => $proximaAss,
+                'rotulo' => 'Assinar '.self::rotuloEtapa($proximaAss),
+                'permitido' => $pode,
+                'motivo' => $motivo,
+            ];
+        }
+
+        return $acoes;
     }
 
     /** Confirmação de recebimento (QR) — até entrega; nunca após conferido. */

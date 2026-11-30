@@ -3,6 +3,7 @@
 namespace iEducar\Packages\BuritiAlmoxarifadoEscolar\Services;
 
 use Illuminate\Support\Facades\Auth;
+use RuntimeException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Throwable;
@@ -47,14 +48,14 @@ class QrCodeRemessa
 
         $url = url('/almoxarifado-escolar/confirmar-recebimento/'.$token);
         $apiPath = '/api/apps/v1/equipe/almox/confirmar';
-        // QR / APP: payload canônico da API (status = assinatura de entrega).
+        // QR / APP: a leitura avança só a próxima etapa e assina com quem leu, se a etapa for formal.
         $payloadScan = [
-            'tipo' => 'almox_confirmar_recebimento',
+            'tipo' => 'almox_avancar_etapa',
             'pedido_id' => $pedidoId,
             'token' => $token,
             'endpoint' => $apiPath,
             'metodo' => 'POST',
-            'permissao' => 'almoxarifado.permissoes.assinaturas.entrega',
+            'permissao' => 'proxima_etapa',
             'web_url' => $url,
         ];
 
@@ -137,46 +138,28 @@ class QrCodeRemessa
         return null;
     }
 
-    public static function confirmarRecebimento(string $token, ?int $usuarioId = null): bool
+    /**
+     * Lê o QR e avança uma etapa do ciclo, com a permissão e a assinatura do usuário logado.
+     *
+     * @return array{etapa:string,status:string,assinatura:bool,message:string,pedido_id:int}
+     */
+    public static function confirmarRecebimento(string $token, ?int $usuarioId = null): array
     {
         $pedidoId = self::validarToken($token);
         if ($pedidoId === null || $pedidoId < 1) {
-            return false;
+            throw new RuntimeException('QR/token inválido ou expirado.');
         }
 
         $usuarioId = $usuarioId ?? (Auth::id() ? (int) Auth::id() : null);
         if ($usuarioId === null || $usuarioId < 1) {
-            return false;
+            throw new RuntimeException('Usuário não autenticado.');
         }
-        // QR faz o papel da assinatura de entrega: só quem tem permissão da etapa.
-        if (! self::usuarioPodeConfirmarEntrega($usuarioId)) {
-            return false;
-        }
-        $ok = false;
-
-        if (Schema::hasTable('almoxarifado.remessas')) {
-            try {
-                $afetados = DB::table('almoxarifado.remessas')
-                    ->where('id', $pedidoId)
-                    ->update([
-                        'status' => 'recebido',
-                        'recebido_em' => now(),
-                        'recebido_por' => $usuarioId,
-                        'updated_at' => now(),
-                    ]);
-                $ok = $afetados > 0;
-            } catch (Throwable) {
-                $ok = false;
-            }
+        $user = \App\User::query()->find($usuarioId);
+        if (! $user instanceof \App\User) {
+            throw new RuntimeException('Usuário não autenticado.');
         }
 
-        if (! $ok) {
-            $ok = self::atualizarPedidoPoc($pedidoId, $usuarioId);
-        }
-
-        if (! $ok) {
-            return false;
-        }
+        $resultado = PedidoCarrinho::avancarProximaEtapa($pedidoId, $user);
 
         if (Schema::hasTable('almoxarifado.remessa_tokens')) {
             try {
@@ -190,7 +173,7 @@ class QrCodeRemessa
 
         self::registrarConfirmacao($pedidoId, $token, $usuarioId);
 
-        return true;
+        return $resultado + ['pedido_id' => $pedidoId];
     }
 
     /** @deprecated prefer view pedido-qr */
@@ -216,132 +199,6 @@ class QrCodeRemessa
         $salt = (string) config('app.key', 'ieducar-laguna');
 
         return substr(hash('sha256', 'almox-qr|'.$pedidoId.'|'.$salt), 0, 32);
-    }
-
-    private static function atualizarPedidoPoc(int $pedidoId, ?int $usuarioId): bool
-    {
-        if (! PocRegistro::disponivel()) {
-            return false;
-        }
-
-        try {
-            $pedido = PedidoCarrinho::obter($pedidoId);
-        } catch (Throwable) {
-            return false;
-        }
-
-        $p = $pedido['payload'];
-        $statusAtual = (string) ($p['status'] ?? '');
-
-        if ($statusAtual === PedidoCarrinho::STATUS_CARRINHO) {
-            return false;
-        }
-
-        // Parcial bloqueado ou já conferido: QR não confirma.
-        if (! PedidoCarrinho::podeConfirmarRecebimento($p)) {
-            return false;
-        }
-
-        if (! in_array($statusAtual, [PedidoCarrinho::STATUS_ENTREGUE, PedidoCarrinho::STATUS_CONFERIDO], true)) {
-            $p['status'] = PedidoCarrinho::STATUS_ENTREGUE;
-        }
-
-        $agora = now();
-        $p['recebido_em'] = $agora->toDateTimeString();
-        $p['recebido_por'] = $usuarioId;
-        $p['recebido_via'] = 'qrcode';
-
-        if (empty($p['assinaturas']['entrega'])) {
-            $nome = 'QR Code';
-            $login = null;
-            if ($usuarioId) {
-                $u = Auth::user();
-                $nome = $u?->name ?? $u?->login ?? $u?->email ?? ('Usuário #'.$usuarioId);
-                $login = $u?->login ?? null;
-            }
-            $p['assinaturas']['entrega'] = [
-                'responsavel' => $nome,
-                'responsavel_id' => $usuarioId,
-                'login' => $login,
-                'observacao' => 'Confirmado via QR Code / API',
-                'quando' => $agora->format('d/m/Y H:i:s'),
-                'quando_iso' => $agora->toIso8601String(),
-                'quando_raw' => $agora->toDateTimeString(),
-                'via' => 'qrcode',
-            ];
-            try {
-                $p = (new NotaAssinaturaDigital())->aposAssinarEtapa(
-                    $pedidoId,
-                    'entrega',
-                    $p,
-                    $nome,
-                    $login,
-                );
-            } catch (Throwable $e) {
-                report($e);
-            }
-        }
-
-        if (empty($p['baixa_estoque'])) {
-            try {
-                foreach ($p['itens'] ?? [] as $item) {
-                    if (($item['origem'] ?? 'catalogo') !== 'catalogo') {
-                        continue;
-                    }
-                    MovimentoEstoque::registrar(
-                        MovimentoEstoque::SAIDA,
-                        (string) $item['sku'],
-                        (string) $item['titulo'],
-                        (int) $item['quantidade'],
-                        'pedido',
-                        $pedidoId,
-                        'Baixa automática na confirmação QR do pedido #'.$pedidoId,
-                        (string) ($p['assinaturas']['entrega']['responsavel'] ?? 'QR Code'),
-                        $usuarioId,
-                    );
-                }
-                $p['baixa_estoque'] = true;
-                $p['baixa_em'] = $agora->toDateTimeString();
-            } catch (Throwable) {
-                //
-            }
-        }
-
-        $ok = PocRegistro::atualizar(
-            $pedidoId,
-            $p,
-            (string) ($p['escola'] ?? ''),
-            $p['status'].' · '.count($p['itens'] ?? []).' item(ns) · QR',
-        );
-        if ($ok) {
-            $proxima = PedidoCarrinho::proximaEtapaPendente($p);
-            if ($proxima !== null) {
-                PedidoCarrinho::notificarEtapaPendente($pedidoId, $proxima, $p);
-            }
-        }
-
-        return $ok;
-    }
-
-    private static function usuarioPodeConfirmarEntrega(int $usuarioId): bool
-    {
-        if (! class_exists(\iEducar\Packages\BuritiAlmoxarifadoEscolar\Support\PermissoesAlmoxarifado::class)) {
-            return false;
-        }
-        try {
-            $user = Auth::user();
-            if ($user instanceof \App\User && (int) $user->getAuthIdentifier() === $usuarioId) {
-                return \iEducar\Packages\BuritiAlmoxarifadoEscolar\Support\PermissoesAlmoxarifado::podeAssinar($user, 'entrega');
-            }
-            $user = \App\User::query()->find($usuarioId);
-            if (! $user instanceof \App\User) {
-                return false;
-            }
-
-            return \iEducar\Packages\BuritiAlmoxarifadoEscolar\Support\PermissoesAlmoxarifado::podeAssinar($user, 'entrega');
-        } catch (Throwable) {
-            return false;
-        }
     }
 
     private static function armazenarToken(string $token, int $pedidoId): void

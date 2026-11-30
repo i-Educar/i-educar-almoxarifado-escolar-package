@@ -5,6 +5,8 @@ namespace iEducar\Packages\BuritiAlmoxarifadoEscolar\Http\Controllers;
 use Dompdf\Dompdf;
 use Dompdf\Options;
 use iEducar\Packages\AdvancedReports\Services\PdfRenderService;
+use iEducar\Packages\BuritiAlmoxarifadoEscolar\Services\AberturaCarrinho;
+use iEducar\Packages\BuritiAlmoxarifadoEscolar\Services\InclusaoItemCarrinho;
 use iEducar\Packages\BuritiAlmoxarifadoEscolar\Services\AlertaCompra;
 use iEducar\Packages\BuritiAlmoxarifadoEscolar\Services\BalancoAlmoxarifado;
 use iEducar\Packages\BuritiAlmoxarifadoEscolar\Services\ItemFoto;
@@ -22,8 +24,6 @@ use Illuminate\Http\Response;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Controller;
 use Illuminate\Support\Facades\Auth;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\View\View;
 use Throwable;
 
@@ -662,47 +662,16 @@ class AlmoxarifadoController extends Controller
 
     public function abrirPedido(Request $request): RedirectResponse
     {
-        $user = PermissoesAlmoxarifado::usuarioAtual();
-        if (! PermissoesAlmoxarifado::podeCarrinhoSetor($user)) {
-            return back()->with('erro', 'Sem permissão para abrir carrinho por setor. Peça liberação do processo «Carrinho por setor» (cadastra) ou ALMOXARIFADO_CARRINHO_SETOR=true.');
-        }
-
         $setor = trim((string) $request->input('setor', ''));
-        if ($setor === '') {
-            return back()->withInput()->with('erro', 'Informe o setor solicitante.');
-        }
-
-        $escola = trim((string) $request->input('escola', ''));
-        if ($escola === '') {
-            return back()->withInput()->with('erro', 'Informe a escola / unidade.');
-        }
-
-        $solicitanteId = (int) $request->input('solicitante_id', 0);
-        if ($solicitanteId > 0 && ! $this->usuarioPertenceEscola($solicitanteId, $escola)) {
-            return back()->withInput()->with('erro', 'O solicitante não está vinculado à escola selecionada. Escolha alguém da unidade.');
-        }
-        if ($solicitanteId <= 0) {
-            $dados = PermissoesAlmoxarifado::dadosUsuarioLogado();
-            $solicitanteId = (int) ($dados['id'] ?? 0);
-            $solicitante = $dados['nome'];
-            // Logado só entra como solicitante se pertencer à escola (ou for admin sem vínculo obrigatório).
-            if ($solicitanteId > 0 && ! $this->usuarioPertenceEscola($solicitanteId, $escola)
-                && ! $this->atorPodeSolicitarSemVinculo($user)) {
-                return back()->withInput()->with('erro', 'Selecione um solicitante vinculado à escola «'.$escola.'».');
-            }
-        } else {
-            $solicitante = $this->nomeUsuarioPorId($solicitanteId);
-        }
-
         try {
-            $aberto = PedidoCarrinho::abrir(
-                $escola,
-                $solicitante,
-                $solicitanteId > 0 ? $solicitanteId : null,
+            $aberto = AberturaCarrinho::abrir(
+                PermissoesAlmoxarifado::usuarioAtual(),
+                (string) $request->input('escola', ''),
                 $setor,
+                (int) $request->input('solicitante_id', 0),
             );
         } catch (Throwable $e) {
-            return back()->with('erro', $e->getMessage());
+            return back()->withInput()->with('erro', $e->getMessage());
         }
 
         return redirect('/almoxarifado-escolar/pedidos/'.$aberto['id'])
@@ -858,125 +827,26 @@ class AlmoxarifadoController extends Controller
 
     public function adicionarItemPedido(Request $request, int $id): RedirectResponse
     {
-        $modo = (string) $request->input('modo', 'catalogo'); // catalogo|fora_catalogo
-        $qtd = max(1, (int) $request->input('quantidade', 1));
         $user = PermissoesAlmoxarifado::usuarioAtual();
-
-        try {
-            $pedido = PedidoCarrinho::obter($id);
-        } catch (Throwable $e) {
-            return back()->with('erro', $e->getMessage());
-        }
-
-        if ($modo === 'fora_catalogo') {
-            if (! PermissoesAlmoxarifado::podePedidoForaCatalogo($user)) {
-                return back()->with('erro', 'Sem permissão para pedir item fora do catálogo. Libere «Pedido fora do catálogo» (cadastra) ou ALMOXARIFADO_PEDIDO_FORA_CATALOGO=true.');
-            }
-            $titulo = trim((string) $request->input('titulo_livre', $request->input('item', '')));
-            $skuLivre = strtoupper(trim((string) $request->input('sku_livre', '')));
-            if ($titulo === '') {
-                return back()->with('erro', 'Descreva o item não cadastrado.');
-            }
-            // Se o texto bater com um item do catálogo, bloqueia — evita digitação errada.
-            foreach ($this->carregarItens() as $i) {
-                if (strcasecmp($i['sku'], $titulo) === 0
-                    || strcasecmp($i['titulo'], $titulo) === 0
-                    || ($skuLivre !== '' && strcasecmp($i['sku'], $skuLivre) === 0)) {
-                    return back()->with('erro', 'Este item já existe no catálogo ('.$i['sku'].'). Use a lista de itens disponíveis.');
-                }
-            }
-            $sku = $skuLivre !== '' ? $skuLivre : 'NOVO';
-            try {
-                $alertaId = AlertaCompra::registrar([
-                    'sku' => $sku,
-                    'titulo' => $titulo,
-                    'quantidade' => $qtd,
-                    'motivo' => 'fora_catalogo',
-                    'escola' => (string) ($pedido['payload']['escola'] ?? ''),
-                    'setor' => $pedido['payload']['setor'] ?? null,
-                    'pedido_id' => $id,
-                    'solicitante' => $pedido['payload']['solicitante'] ?? null,
-                    'solicitante_id' => $pedido['payload']['solicitante_id'] ?? null,
-                ]);
-                PedidoCarrinho::adicionarItem($id, $sku, $titulo, $qtd, 'fora_catalogo', $alertaId);
-            } catch (Throwable $e) {
-                return back()->with('erro', $e->getMessage());
-            }
-
-            return redirect('/almoxarifado-escolar/pedidos/'.$id)
-                ->with('ok', "{$qtd}× {$titulo} incluído (fora do catálogo). Alerta de compra #{$alertaId} gerado.");
-        }
-
-        $skuRaw = trim((string) $request->input('item', ''));
-        [$sku, $titulo] = $this->resolverItem($skuRaw);
-        if ($sku === '' || $titulo === '') {
-            return back()->with('erro', 'Selecione um item do catálogo.');
-        }
-
-        $catalogo = collect($this->carregarItens())->first(
-            static fn (array $i): bool => strcasecmp($i['sku'], $sku) === 0
-        );
-        if ($catalogo === null) {
-            if (! PermissoesAlmoxarifado::podePedidoForaCatalogo($user)) {
-                return back()->with('erro', 'Item não cadastrado. Só quem tem permissão especial pode pedir fora do catálogo.');
-            }
-
-            return back()->with('erro', 'Item não encontrado no catálogo. Use «Item não cadastrado» com a permissão especial.');
-        }
-
-        $saldo = (int) ($catalogo['saldo'] ?? 0);
-        if ($saldo <= 0) {
-            if (! PermissoesAlmoxarifado::podePedidoForaCatalogo($user)) {
-                return back()->with('erro', "Item «{$titulo}» sem saldo disponível. Sem permissão para gerar alerta de compra.");
-            }
-            try {
-                $alertaId = AlertaCompra::registrar([
-                    'sku' => $sku,
-                    'titulo' => $titulo,
-                    'quantidade' => $qtd,
-                    'motivo' => 'sem_saldo',
-                    'escola' => (string) ($pedido['payload']['escola'] ?? ''),
-                    'setor' => $pedido['payload']['setor'] ?? null,
-                    'pedido_id' => $id,
-                    'solicitante' => $pedido['payload']['solicitante'] ?? null,
-                    'solicitante_id' => $pedido['payload']['solicitante_id'] ?? null,
-                ]);
-                PedidoCarrinho::adicionarItem(
-                    $id,
-                    $sku,
-                    $titulo,
-                    $qtd,
-                    'sem_saldo',
-                    $alertaId,
-                    isset($catalogo['foto']) ? (string) $catalogo['foto'] : null,
-                );
-            } catch (Throwable $e) {
-                return back()->with('erro', $e->getMessage());
-            }
-
-            return redirect('/almoxarifado-escolar/pedidos/'.$id)
-                ->with('ok', "{$qtd}× {$titulo} sem saldo — alerta de compra #{$alertaId} gerado.");
-        }
-
-        if ($qtd > $saldo) {
-            return back()->with('erro', "Saldo insuficiente de {$titulo}: disponível {$saldo}.");
+        if (! $user instanceof \App\User) {
+            return back()->with('erro', 'Usuário não autenticado.');
         }
 
         try {
-            PedidoCarrinho::adicionarItem(
+            $resultado = InclusaoItemCarrinho::incluir(
+                $user,
                 $id,
-                $sku,
-                $titulo,
-                $qtd,
-                'catalogo',
-                null,
-                isset($catalogo['foto']) ? (string) $catalogo['foto'] : null,
+                (string) $request->input('modo', 'catalogo'),
+                trim((string) $request->input('item', '')),
+                max(1, (int) $request->input('quantidade', 1)),
+                trim((string) $request->input('titulo_livre', $request->input('item', ''))),
+                strtoupper(trim((string) $request->input('sku_livre', ''))),
             );
         } catch (Throwable $e) {
             return back()->with('erro', $e->getMessage());
         }
 
-        return redirect('/almoxarifado-escolar/pedidos/'.$id)->with('ok', "{$qtd}× {$titulo} no carrinho.");
+        return redirect('/almoxarifado-escolar/pedidos/'.$id)->with('ok', $resultado['mensagem']);
     }
 
     public function removerItemPedido(Request $request, int $id): RedirectResponse
@@ -1088,39 +958,19 @@ class AlmoxarifadoController extends Controller
         if ($usuario === null) {
             return redirect('/login')->with('erro', 'Faça login para confirmar o recebimento (QR exige usuário autenticado).');
         }
-        if (! PermissoesAlmoxarifado::podeAssinar($usuario, 'entrega')) {
-            return redirect('/almoxarifado-escolar/pedidos')
-                ->with('erro', 'Seu perfil não tem permissão para confirmar entrega via QR (etapa Entrega).');
-        }
 
         $pedidoId = QrCodeRemessa::validarToken($token);
-        if ($pedidoId) {
-            try {
-                $pedido = PedidoCarrinho::obter($pedidoId);
-                $pp = $pedido['payload'];
-                if (PedidoCarrinho::finalizado($pp)) {
-                    return redirect('/almoxarifado-escolar/pedidos/'.$pedidoId)
-                        ->with('erro', 'Pedido já conferido e finalizado — confirmação de recebimento encerrada.');
-                }
-                if (PedidoCarrinho::bloqueiaEntrega($pp)) {
-                    return redirect('/almoxarifado-escolar/pedidos/'.$pedidoId)
-                        ->with('erro', 'Pedido parcial: há itens faltosos. O almoxarifado precisa retirá-los antes da confirmação de recebimento.');
-                }
-            } catch (Throwable) {
-                // segue para validação padrão do token
-            }
-        }
-        $ok = QrCodeRemessa::confirmarRecebimento($token, (int) $usuario->getAuthIdentifier());
-        if (! $ok) {
-            return redirect('/almoxarifado-escolar/pedidos')
-                ->with('erro', 'Token inválido, expirado, pedido bloqueado (parcial) ou sem permissão.');
-        }
-
         $destino = $pedidoId
             ? '/almoxarifado-escolar/pedidos/'.$pedidoId.'/nota'
             : '/almoxarifado-escolar/pedidos';
 
-        return redirect($destino)->with('ok', 'Recebimento confirmado via QR Code (assinatura de entrega).');
+        try {
+            $resultado = QrCodeRemessa::confirmarRecebimento($token, (int) $usuario->getAuthIdentifier());
+        } catch (Throwable $e) {
+            return redirect($destino)->with('erro', $e->getMessage());
+        }
+
+        return redirect($destino)->with('ok', (string) ($resultado['message'] ?? 'Etapa avançada via QR Code.'));
     }
 
     public function notaPedido(int $id): Response|RedirectResponse
@@ -1687,36 +1537,7 @@ class AlmoxarifadoController extends Controller
      */
     private function carregarItens(): array
     {
-        if (PocRegistro::contar('item') > 0) {
-            $out = [];
-            foreach (PocRegistro::listar('item', 500) as $r) {
-                $p = $r['payload'];
-                $foto = trim((string) ($p['foto'] ?? ''));
-                $foto = $foto !== '' ? $foto : null;
-                $out[] = [
-                    'id' => (int) $r['id'],
-                    'sku' => (string) ($p['sku'] ?? $r['meta'] ?? 'SKU'.$r['id']),
-                    'titulo' => (string) ($p['titulo'] ?? $r['titulo']),
-                    'saldo' => (int) ($p['saldo'] ?? 0),
-                    'minimo' => (int) ($p['minimo'] ?? 0),
-                    'foto' => $foto,
-                    'foto_url' => ItemFoto::url($foto),
-                ];
-            }
-
-            return $out;
-        }
-
-        if (! (bool) config('almoxarifado.seed_demo_se_vazio', true)) {
-            return [];
-        }
-
-        return [
-            ['id' => 0, 'sku' => 'CAD-A4', 'titulo' => 'Caderno A4', 'saldo' => 120, 'minimo' => 40, 'foto' => null, 'foto_url' => null],
-            ['id' => 0, 'sku' => 'LAP-HB', 'titulo' => 'Lápis HB', 'saldo' => 18, 'minimo' => 50, 'foto' => null, 'foto_url' => null],
-            ['id' => 0, 'sku' => 'SULFITE', 'titulo' => 'Resma sulfite', 'saldo' => 64, 'minimo' => 20, 'foto' => null, 'foto_url' => null],
-            ['id' => 0, 'sku' => 'GIZ', 'titulo' => 'Giz branco', 'saldo' => 8, 'minimo' => 30, 'foto' => null, 'foto_url' => null],
-        ];
+        return InclusaoItemCarrinho::catalogo();
     }
 
     private function podeResolverCobertura(mixed $user): bool
@@ -1761,24 +1582,7 @@ class AlmoxarifadoController extends Controller
      */
     private function escolasDaRede(): array
     {
-        if (! (bool) config('almoxarifado.escolas_do_nucleo', true)) {
-            return [['cod' => null, 'nome' => 'EMEF Norte'], ['cod' => null, 'nome' => 'EMEF Sul']];
-        }
-        if (! Schema::hasTable('pmieducar.escola') || ! Schema::hasTable('cadastro.juridica')) {
-            return [['cod' => null, 'nome' => 'EMEF Norte'], ['cod' => null, 'nome' => 'EMEF Sul']];
-        }
-        try {
-            return DB::table('pmieducar.escola')
-                ->join('cadastro.juridica', 'cadastro.juridica.idpes', '=', 'pmieducar.escola.ref_idpes')
-                ->where('pmieducar.escola.ativo', 1)
-                ->orderBy('cadastro.juridica.fantasia')
-                ->limit(200)
-                ->get(['pmieducar.escola.cod_escola as cod', 'cadastro.juridica.fantasia as nome'])
-                ->map(static fn ($r): array => ['cod' => (int) $r->cod, 'nome' => (string) $r->nome])
-                ->all();
-        } catch (Throwable) {
-            return [['cod' => null, 'nome' => 'EMEF Norte']];
-        }
+        return AberturaCarrinho::escolas();
     }
 
     private function nomeUsuario(): string
@@ -1790,191 +1594,24 @@ class AlmoxarifadoController extends Controller
 
     private function nomeUsuarioPorId(int $id): ?string
     {
-        if ($id < 1) {
-            return null;
-        }
-        foreach ($this->usuariosRede() as $u) {
-            if ((int) $u['id'] === $id) {
-                return (string) $u['nome'];
-            }
-        }
-
-        try {
-            if (Schema::hasTable('cadastro.pessoa')) {
-                $nome = DB::table('cadastro.pessoa')->where('idpes', $id)->value('nome');
-                if (is_string($nome) && trim($nome) !== '') {
-                    return trim($nome);
-                }
-            }
-        } catch (Throwable) {
-            //
-        }
-
-        return null;
+        return AberturaCarrinho::nomePorId($id);
     }
 
     /**
-     * Quem pode solicitar itens no carrinho: processo carrinho por setor ou pedidos,
-     * com vínculo escola_usuario (filtrado na UI pela escola escolhida).
-     *
      * @return list<array{id:int,nome:string,login:string,meta?:string,data:array{escolas:string}}>
      */
     private function usuariosSolicitantes(): array
     {
-        $lista = $this->usuariosRede([
-            \iEducar\Packages\BuritiAlmoxarifadoEscolar\Support\Processos::CARRINHO_SETOR,
-            \iEducar\Packages\BuritiAlmoxarifadoEscolar\Support\Processos::PEDIDOS,
-        ]);
-
-        // Só entram candidatos com ao menos uma escola — a UI filtra pela unidade.
-        return array_values(array_filter(
-            $lista,
-            static fn (array $u): bool => trim((string) ($u['data']['escolas'] ?? '')) !== ''
-        ));
+        return AberturaCarrinho::solicitantes();
     }
 
     /**
-     * Usuários do módulo (pedidos / movimentos / painel), com data-escolas.
-     *
      * @param  list<int>|null  $processos
      * @return list<array{id:int,nome:string,login:string,meta?:string,data?:array{escolas:string}}>
      */
     private function usuariosRede(?array $processos = null): array
     {
-        $processos ??= [
-            \iEducar\Packages\BuritiAlmoxarifadoEscolar\Support\Processos::PEDIDOS,
-            \iEducar\Packages\BuritiAlmoxarifadoEscolar\Support\Processos::MOVIMENTOS,
-            \iEducar\Packages\BuritiAlmoxarifadoEscolar\Support\Processos::PAINEL,
-        ];
-
-        if (class_exists(\iEducar\Packages\BuritiLagunaAmbiente\Support\UsuariosSelecionaveis::class)) {
-            return $this->comEscolas(\iEducar\Packages\BuritiLagunaAmbiente\Support\UsuariosSelecionaveis::paraSelect(
-                Auth::user(),
-                $processos,
-            ));
-        }
-
-        if (! Schema::hasTable('pmieducar.usuario') || ! Schema::hasTable('portal.funcionario')) {
-            return [];
-        }
-
-        try {
-            $rows = DB::table('pmieducar.usuario as u')
-                ->join('portal.funcionario as f', 'f.ref_cod_pessoa_fj', '=', 'u.cod_usuario')
-                ->leftJoin('cadastro.pessoa as p', 'p.idpes', '=', 'u.cod_usuario')
-                ->where('u.ativo', 1)
-                ->where('f.ativo', 1)
-                ->orderBy('p.nome')
-                ->orderBy('f.matricula')
-                ->limit(400)
-                ->get([
-                    'u.cod_usuario as id',
-                    'p.nome',
-                    'f.matricula as login',
-                ]);
-        } catch (Throwable) {
-            return [];
-        }
-
-        $out = [];
-        foreach ($rows as $r) {
-            $login = (string) ($r->login ?? '');
-            $nome = trim((string) ($r->nome ?? ''));
-            if ($nome === '') {
-                $nome = $login !== '' ? $login : ('Usuário #'.$r->id);
-            }
-            $out[] = [
-                'id' => (int) $r->id,
-                'nome' => $nome,
-                'login' => $login,
-                'meta' => $login,
-            ];
-        }
-
-        return $this->comEscolas($out);
-    }
-
-    /**
-     * @param  list<array{id:int,nome:string,login:string,meta?:string}>  $usuarios
-     * @return list<array{id:int,nome:string,login:string,meta?:string,data:array{escolas:string}}>
-     */
-    private function comEscolas(array $usuarios): array
-    {
-        $ids = array_values(array_unique(array_map(static fn (array $u): int => (int) $u['id'], $usuarios)));
-        $porUsuario = [];
-        if ($ids !== [] && Schema::hasTable('pmieducar.escola_usuario')) {
-            try {
-                $rows = DB::table('pmieducar.escola_usuario')
-                    ->whereIn('ref_cod_usuario', $ids)
-                    ->get(['ref_cod_usuario', 'ref_cod_escola']);
-                foreach ($rows as $r) {
-                    $porUsuario[(int) $r->ref_cod_usuario][] = (int) $r->ref_cod_escola;
-                }
-            } catch (Throwable) {
-                $porUsuario = [];
-            }
-        }
-
-        foreach ($usuarios as &$usuario) {
-            $escolas = $porUsuario[(int) $usuario['id']] ?? [];
-            $usuario['data'] = ['escolas' => implode(',', $escolas)];
-        }
-        unset($usuario);
-
-        return $usuarios;
-    }
-
-    private function usuarioPertenceEscola(int $usuarioId, string $escolaNome): bool
-    {
-        if ($usuarioId < 1 || $escolaNome === '') {
-            return false;
-        }
-        if (! Schema::hasTable('pmieducar.escola_usuario')
-            || ! Schema::hasTable('pmieducar.escola')
-            || ! Schema::hasTable('cadastro.juridica')) {
-            return true;
-        }
-
-        try {
-            $cod = DB::table('pmieducar.escola')
-                ->join('cadastro.juridica', 'cadastro.juridica.idpes', '=', 'pmieducar.escola.ref_idpes')
-                ->where('cadastro.juridica.fantasia', $escolaNome)
-                ->value('pmieducar.escola.cod_escola');
-            if (! $cod) {
-                return false;
-            }
-
-            return DB::table('pmieducar.escola_usuario')
-                ->where('ref_cod_usuario', $usuarioId)
-                ->where('ref_cod_escola', (int) $cod)
-                ->exists();
-        } catch (Throwable) {
-            return false;
-        }
-    }
-
-    /** Admin / institucional pode abrir carrinho sem estar em escola_usuario. */
-    private function atorPodeSolicitarSemVinculo(?\App\User $user): bool
-    {
-        if ($user === null) {
-            return false;
-        }
-        try {
-            $nivel = method_exists($user, 'getLevel') ? (int) $user->getLevel() : null;
-            if ($nivel === null && isset($user->type)) {
-                $nivel = (int) ($user->type->level ?? $user->type->nivel ?? 0) ?: null;
-            }
-            if ($nivel === null) {
-                return false;
-            }
-
-            return in_array($nivel, [
-                \App\Models\LegacyUserType::LEVEL_ADMIN,
-                \App\Models\LegacyUserType::LEVEL_INSTITUTIONAL,
-            ], true);
-        } catch (Throwable) {
-            return false;
-        }
+        return AberturaCarrinho::usuarios($processos);
     }
 
     /** Exibição PT-BR (humanizado na UI; absoluto em PDF/listas densas). */
